@@ -24,7 +24,8 @@ RC: 0 sin cambio o publicado · 1 desfase en --check · 2 configuracion
 (clave ausente, proyeccion ilegible) · 3 error de la API · 4 limite de la API
 (429) · 5 cifras que cambian en una sustitucion · 6 canonica invalida ·
 7 el cuerpo no esta en ingles · 8 la red no alcanza dev.to · 9 falta una
-proyeccion · 10 al menos una canonica incoherente · 20 argumentos.
+proyeccion · 10 al menos una canonica incoherente · 11 el PUT borraria un pie
+que la fuente no tiene (medido: 6 de 42 articulos vivos) · 20 argumentos.
 """
 
 from __future__ import annotations
@@ -324,8 +325,28 @@ def fallo_de_api(estado: int, respuesta) -> int:
     return 3
 
 
-def reparar(raiz: Path, slug: str, clave_api: str, transporte, publicado: bool, enviar: bool) -> int:
-    """PUT idempotente: si el cuerpo remoto ya es el local, no se envia nada."""
+PIE = re.compile(r"<!--\s*HUELLA-PIE-[A-Za-z0-9-]+")
+
+
+def pies_huerfanos(remoto: str, local: str) -> list[str]:
+    """Los pies que el articulo vivo lleva y la fuente no.
+
+    Se editaron en el editor de dev.to y nunca volvieron al arbol. Un PUT
+    manda el cuerpo local entero, asi que los borra en silencio: el articulo
+    pierde el enlace saliente a la canonica. Medido el 12-Nov-2026: 6 de los
+    42 articulos vivos llevan un pie que no existe en ningun repo.
+    """
+    return sorted({m.group(0) for m in PIE.finditer(remoto) if m.group(0) not in local})
+
+
+def reparar(raiz: Path, slug: str, clave_api: str, transporte, publicado, enviar: bool, forzar: bool = False) -> int:
+    """PUT idempotente: si el cuerpo remoto ya es el local, no se envia nada.
+
+    `publicado=None` significa "no tocar la visibilidad". Antes, el valor salia
+    siempre de la linea de ordenes y nunca del articulo que ya vivia alla: un
+    `--reparar` sobre un borrador mandaba `published: True` y lo publicaba. Un
+    borrador salio a la luz sin que nadie lo pidiera.
+    """
     encabezado, cuerpo, _ = leer(raiz, slug)
     estado, listado = transporte("GET", API + "/articles/me/all?per_page=1000", clave_api, None)
     if estado != 200:
@@ -339,17 +360,43 @@ def reparar(raiz: Path, slug: str, clave_api: str, transporte, publicado: bool, 
     print("%s: reconocido por %s (id=%s)" % (slug, por, remoto.get("id")))
     if not remoto.get("canonical_url"):
         print("  WARN: el articulo remoto no declara canonica; el PUT la añade (%s)" % canonica)
-    if normalizar(remoto.get("body_markdown") or "") == normalizar(cuerpo):
+    remoto_publicado = bool(remoto.get("published"))
+    visibilidad = remoto_publicado if publicado is None else bool(publicado)
+    mismo_cuerpo = normalizar(remoto.get("body_markdown") or "") == normalizar(cuerpo)
+    if mismo_cuerpo and visibilidad == remoto_publicado:
         print("%s: sin cambio (id=%s, sha256:%s)" % (slug, remoto["id"], huella(cuerpo)))
         return 0
-    print(
-        "%s: DESFASE id=%s remoto=%d B local=%d B sha256:%s"
-        % (slug, remoto["id"], len(remoto.get("body_markdown") or ""), len(cuerpo.encode("utf-8")), huella(cuerpo))
-    )
+    if mismo_cuerpo:
+        print("%s: cuerpo identico (id=%s, sha256:%s)" % (slug, remoto["id"], huella(cuerpo)))
+    else:
+        huerfanos = pies_huerfanos(remoto.get("body_markdown") or "", cuerpo)
+        if huerfanos:
+            sys.stdout.flush()
+            print(
+                "  FRENO: el remoto lleva %d pie(s) que la fuente no tiene: %s" % (len(huerfanos), ", ".join(huerfanos)),
+                file=sys.stderr,
+            )
+            print(
+                "  El PUT los borraria del articulo vivo: lleva el pie a la fuente, o declara --forzar para descartarlo.",
+                file=sys.stderr,
+            )
+            if enviar and not forzar:
+                return 11
+        print(
+            "%s: DESFASE id=%s remoto=%d B local=%d B sha256:%s"
+            % (slug, remoto["id"], len(remoto.get("body_markdown") or ""), len(cuerpo.encode("utf-8")), huella(cuerpo))
+        )
+    if visibilidad == remoto_publicado:
+        print("  visibilidad: %s, no se toca" % ("publicado" if remoto_publicado else "borrador"))
+    else:
+        print(
+            "  visibilidad: %s -> %s (declarada en la linea de ordenes)"
+            % ("publicado" if remoto_publicado else "borrador", "publicado" if visibilidad else "borrador")
+        )
     if not enviar:
         print("  SECO: no se envio nada. --enviar para reparar.")
         return 0
-    datos = payload(encabezado, cuerpo, publicado)
+    datos = payload(encabezado, cuerpo, visibilidad)
     estado, respuesta = transporte("PUT", "%s/articles/%s" % (API, remoto["id"]), clave_api, datos)
     if estado not in (200, 201):
         return fallo_de_api(estado, respuesta)
@@ -653,6 +700,16 @@ def main(argv=None, transporte=transporte_urllib) -> int:
     p.add_argument("--excusa", help="razon por la que las cifras cambian; sin ella, se rechaza")
     p.add_argument("--canonica", help="URL https a la que el articulo debe declarar como canonica")
     p.add_argument("--borrador", action="store_true", help="publicar como borrador en vez de publico")
+    p.add_argument(
+        "--publicar",
+        action="store_true",
+        help="con --reparar: deja el articulo publicado (por defecto la visibilidad no se toca)",
+    )
+    p.add_argument(
+        "--forzar",
+        action="store_true",
+        help="con --reparar: descarta a proposito los pies que solo viven en dev.to (RC 11 sin esta bandera)",
+    )
     p.add_argument("--clave-archivo", help="archivo con la clave (por defecto, la variable de entorno)")
     p.add_argument(
         "--pre-vuelo",
@@ -717,7 +774,11 @@ def main(argv=None, transporte=transporte_urllib) -> int:
             )
         raiz = Path(args.raiz).resolve()
         if args.reparar:
-            return reparar(raiz, args.reparar, valor, transporte, publicado, args.enviar)
+            if args.publicar and args.borrador:
+                raise Config("--publicar y --borrador se contradicen: elige uno")
+            # Ninguno de los dos: la visibilidad del articulo vivo no se toca.
+            declarada = True if args.publicar else (False if args.borrador else None)
+            return reparar(raiz, args.reparar, valor, transporte, declarada, args.enviar, args.forzar)
         slugs = args.slug or slugs_en(raiz)
         if not slugs:
             raise Config("no hay articulos en ingles que publicar")

@@ -374,6 +374,105 @@ class Reparacion(unittest.TestCase):
         self.assertEqual(datos["article"]["canonical_url"], CANONICA)
         self.assertEqual(datos["article"]["body_markdown"], cuerpo)
 
+    def listado_con(self, cuerpo, publicado):
+        encabezado, _, _ = pd.leer(RAIZ, SLUG)
+        return [
+            {
+                "id": 5005894,
+                "canonical_url": CANONICA,
+                "title": encabezado["title"],
+                "body_markdown": cuerpo,
+                "published": publicado,
+            }
+        ]
+
+    def test_reparar_un_borrador_no_lo_publica(self):
+        # El PUT declaraba `published: True` siempre, porque el valor salia de la
+        # linea de ordenes y no del articulo vivo: reparar el cuerpo de un
+        # borrador lo sacaba a la luz sin que nadie lo pidiera.
+        _, cuerpo, _ = pd.leer(RAIZ, SLUG)
+        transporte = Transporte((200, self.listado_con("plano", False)), (200, {"id": 5005894}))
+        with con_clave():
+            rc = pd.main(["--raiz", str(RAIZ), "--reparar", SLUG, "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 0)
+        self.assertEqual(transporte.metodos, ["GET", "PUT"])
+        _, _, datos = transporte.llamadas[1]
+        self.assertFalse(datos["article"]["published"])
+        self.assertEqual(datos["article"]["body_markdown"], cuerpo)
+
+    def test_reparar_un_publicado_lo_deja_publicado(self):
+        transporte = Transporte((200, self.listado_con("plano", True)), (200, {"id": 5005894}))
+        with con_clave():
+            pd.main(["--raiz", str(RAIZ), "--reparar", SLUG, "--enviar"], transporte=transporte)
+        _, _, datos = transporte.llamadas[1]
+        self.assertTrue(datos["article"]["published"])
+
+    def test_la_visibilidad_declarada_gana_al_remoto(self):
+        transporte = Transporte((200, self.listado_con("plano", True)), (200, {"id": 5005894}))
+        with con_clave():
+            pd.main(
+                ["--raiz", str(RAIZ), "--reparar", SLUG, "--borrador", "--enviar"], transporte=transporte
+            )
+        _, _, datos = transporte.llamadas[1]
+        self.assertFalse(datos["article"]["published"])
+
+    def test_solo_la_visibilidad_declarada_basta_para_un_put(self):
+        # Cuerpo identico y visibilidad distinta: el acto es cambiar quien lo ve.
+        _, cuerpo, _ = pd.leer(RAIZ, SLUG)
+        transporte = Transporte((200, self.listado_con(cuerpo, True)), (200, {"id": 5005894}))
+        with con_clave():
+            rc = pd.main(
+                ["--raiz", str(RAIZ), "--reparar", SLUG, "--borrador", "--enviar"], transporte=transporte
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(transporte.metodos, ["GET", "PUT"])
+        _, _, datos = transporte.llamadas[1]
+        self.assertFalse(datos["article"]["published"])
+
+    def test_un_pie_que_solo_vive_en_devto_frena_el_put(self):
+        # Medido el 12-Nov-2026: 6 de los 42 articulos vivos llevan un pie
+        # HUELLA-PIE-ENLACE-SALIENTE que no existe en ningun arbol. El PUT manda
+        # el cuerpo local entero, asi que lo borraba en silencio.
+        _, cuerpo, _ = pd.leer(RAIZ, SLUG)
+        remoto = cuerpo + "\n\n---\n\n*Read on dev.to.*\n\n<!-- HUELLA-PIE-ENLACE-SALIENTE-20261109 -->\n"
+        transporte = Transporte((200, self.listado_con(remoto, True)), (200, {"id": 5005894}))
+        with con_clave():
+            rc = pd.main(["--raiz", str(RAIZ), "--reparar", SLUG, "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 11)
+        self.assertEqual(transporte.metodos, ["GET"])
+
+    def test_el_freno_del_pie_cede_si_se_declara_forzar(self):
+        _, cuerpo, _ = pd.leer(RAIZ, SLUG)
+        remoto = cuerpo + "\n\n<!-- HUELLA-PIE-ENLACE-SALIENTE-20261109 -->\n"
+        transporte = Transporte((200, self.listado_con(remoto, True)), (200, {"id": 5005894}))
+        with con_clave():
+            rc = pd.main(["--raiz", str(RAIZ), "--reparar", SLUG, "--enviar", "--forzar"], transporte=transporte)
+        self.assertEqual(rc, 0)
+        self.assertEqual(transporte.metodos, ["GET", "PUT"])
+
+    def test_el_freno_del_pie_no_escribe_en_seco(self):
+        _, cuerpo, _ = pd.leer(RAIZ, SLUG)
+        remoto = cuerpo + "\n\n<!-- HUELLA-PIE-ENLACE-SALIENTE-20261109 -->\n"
+        transporte = Transporte((200, self.listado_con(remoto, True)))
+        with con_clave():
+            rc = pd.main(["--raiz", str(RAIZ), "--reparar", SLUG], transporte=transporte)
+        self.assertEqual(rc, 0)
+        self.assertEqual(transporte.metodos, ["GET"])
+
+    def test_un_pie_que_la_fuente_ya_tiene_no_frena(self):
+        _, cuerpo, _ = pd.leer(RAIZ, SLUG)
+        marcado = cuerpo + "\n\n<!-- HUELLA-PIE-ENLACE-SALIENTE-20261109 -->\n"
+        self.assertEqual(pd.pies_huerfanos(marcado, marcado), [])
+
+    def test_publicar_y_borrador_juntos_se_rechazan_sin_abrir_conexion(self):
+        transporte = Transporte()
+        with con_clave():
+            rc = pd.main(
+                ["--raiz", str(RAIZ), "--reparar", SLUG, "--publicar", "--borrador"], transporte=transporte
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(transporte.metodos, [])
+
     def test_una_coma_decimal_es_la_misma_cifra_que_un_punto(self):
         self.assertEqual(pd.numeros("12,06 s"), pd.numeros("12.06 s"))
 
