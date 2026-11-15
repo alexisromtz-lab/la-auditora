@@ -930,3 +930,105 @@ class Canonicos(unittest.TestCase):
         rc, salida = self.correr(copia, gemelo)
         self.assertEqual(rc, 0)
         self.assertIn("GEMELO        2", salida)
+
+
+class ArchivoSuelto(unittest.TestCase):
+    """`--archivo`: crear desde un .md que no vive en el portafolio.
+
+    El articulo de `auditor-toolkit` no tiene `devto.md` que proyectar ni slug
+    en `portafolio/articulos`: su unico vehiculo es el archivo tal cual. Lo que
+    estos falsadores muerden es el defecto del 12-Nov-2026 —derivar la
+    visibilidad del papel en vez de la orden— y el POST a ciegas sobre un
+    articulo que ya existe, que no se puede deshacer porque dev.to no tiene
+    DELETE (medido: 404).
+    """
+
+    TEXTO = (
+        '---\ntitle: "Uno: dos"\npublished: false\ndescription: "d"\n'
+        "tags: testing, python\ncanonical_url: https://example.org/hub/\n"
+        'series: "Instrumentos"\n---\n\n## Uno\n\ncuerpo\n'
+
+    )
+
+    def setUp(self):
+        self.carpeta = tempfile.TemporaryDirectory()
+        self.ruta = Path(self.carpeta.name) / "suelto.md"
+        self.ruta.write_text(self.TEXTO, encoding="utf-8")
+
+    def tearDown(self):
+        self.carpeta.cleanup()
+
+    def test_en_seco_no_hace_ninguna_peticion(self):
+        transporte = Transporte()
+        rc = pd.main(["--archivo", str(self.ruta), "--borrador"], transporte=transporte)
+        self.assertEqual(rc, 0)
+        self.assertEqual(transporte.llamadas, [])
+
+    def test_sin_declarar_visibilidad_se_rechaza_sin_abrir_conexion(self):
+        transporte = Transporte()
+        rc = pd.main(["--archivo", str(self.ruta), "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 2)
+        self.assertEqual(transporte.llamadas, [])
+
+    def test_archivo_y_slug_juntos_se_rechazan(self):
+        transporte = Transporte()
+        rc = pd.main(["--archivo", str(self.ruta), "--slug", SLUG, "--borrador", "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 2)
+        self.assertEqual(transporte.llamadas, [])
+
+    def test_un_archivo_sin_canonica_no_es_publicable(self):
+        self.ruta.write_text('---\ntitle: "Uno"\n---\n\ncuerpo\n', encoding="utf-8")
+        rc = pd.main(["--archivo", str(self.ruta), "--borrador", "--enviar"], transporte=Transporte())
+        self.assertEqual(rc, 2)
+
+    def test_un_tag_con_guion_no_llega_a_la_red(self):
+        self.ruta.write_text(
+            self.TEXTO.replace("tags: testing, python", "tags: machine-learning"),
+            encoding="utf-8",
+        )
+        transporte = Transporte()
+        rc = pd.main(["--archivo", str(self.ruta), "--borrador", "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 2)
+        self.assertEqual(transporte.llamadas, [])
+
+    def test_el_published_del_archivo_no_decide_la_visibilidad(self):
+        # El archivo dice `published: false`; la orden dice --publicar.
+        transporte = Transporte((200, []), (201, {"id": 7, "url": "https://dev.to/x"}))
+        with con_clave():
+            rc = pd.main(["--archivo", str(self.ruta), "--publicar", "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 0)
+        self.assertEqual(transporte.metodos, ["GET", "POST"])
+        _, cuerpo, _ = pd.leer_ruta(self.ruta)
+        metodo, url, datos = transporte.llamadas[1]
+        self.assertTrue(url.endswith("/api/articles"))
+        self.assertTrue(datos["article"]["published"])
+        self.assertEqual(datos["article"]["body_markdown"], cuerpo)
+        self.assertEqual(datos["article"]["series"], "Instrumentos")
+
+    def test_borrador_crea_sin_publicar(self):
+        transporte = Transporte((200, []), (201, {"id": 8}))
+        with con_clave():
+            rc = pd.main(["--archivo", str(self.ruta), "--borrador", "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 0)
+        self.assertFalse(transporte.llamadas[1][2]["article"]["published"])
+
+    def test_si_el_articulo_ya_existe_no_se_duplica(self):
+        existente = {
+            "id": 99,
+            "title": "Uno: dos",
+            "canonical_url": "https://example.org/hub/",
+            "published": False,
+            "url": "https://dev.to/x",
+        }
+        transporte = Transporte((200, [existente]))
+        with con_clave():
+            rc = pd.main(["--archivo", str(self.ruta), "--borrador", "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 11)
+        self.assertEqual(transporte.metodos, ["GET"])
+
+    def test_no_listar_es_un_error_de_la_api_y_no_un_post_a_ciegas(self):
+        transporte = Transporte((500, {"error": "boom"}))
+        with con_clave():
+            rc = pd.main(["--archivo", str(self.ruta), "--borrador", "--enviar"], transporte=transporte)
+        self.assertEqual(rc, 3)
+        self.assertEqual(transporte.metodos, ["GET"])
