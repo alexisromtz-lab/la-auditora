@@ -5,13 +5,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>How I found 6 silent security gates in GnuTLS (and why CI green isn&#x27;t always what it seems) | La Auditora</title>
-  <meta name="description" content="There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the...">
+  <meta name="description" content="There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the code is safe.&quot; In GnuTLS, six test jobs cannot turn it red.">
   <meta name="robots" content="index,follow">
   <link rel="canonical" href="https://alexisromtz-lab.github.io/la-auditora/portafolio/articulos/en/how-i-found-6-silent-security-gates-in-gnutls-and-why-ci-green-isnt-always-what-it-seems-145d/">
 
   <meta property="og:type" content="article">
   <meta property="og:title" content="How I found 6 silent security gates in GnuTLS (and why CI green isn&#x27;t always what it seems)">
-  <meta property="og:description" content="There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the...">
+  <meta property="og:description" content="There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the code is safe.&quot; In GnuTLS, six test jobs cannot turn it red.">
   <meta property="og:url" content="https://alexisromtz-lab.github.io/la-auditora/portafolio/articulos/en/how-i-found-6-silent-security-gates-in-gnutls-and-why-ci-green-isnt-always-what-it-seems-145d/">
   <meta property="og:locale" content="en_US">
   <meta property="article:published_time" content="2026-11-06">
@@ -34,7 +34,7 @@
   <main id="contenido">
     <p class="eyebrow">Article · 2026-11-06</p>
     <h1>How I found 6 silent security gates in GnuTLS (and why CI green isn&#x27;t always what it seems)</h1>
-    <p class="lede">There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the...</p>
+    <p class="lede">There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the code is safe.&quot; In GnuTLS, six test jobs cannot turn it red.</p>
     <div class="proof"><span>devops</span><span>gitlab</span><span>security</span><span>opensource</span></div>
 
 <p>There is a dangerous assumption in modern software engineering: <strong>"The pipeline is green, therefore the code is safe."</strong></p>
@@ -87,8 +87,54 @@
 
 <p>Instead of:</p>
 
-<pre><code class="language-yaml">allow_failure: true
-</code></pre>
+<pre><code class="language-yaml">allow_failure: true</code></pre>
+
+<p>Do this instead:</p>
+
+<pre><code class="language-yaml">allow_failure:
+  exit_codes: [137]</code></pre>
+
+<p><code>137</code> is SIGKILL: the code you get from an OOM kill or a runner timeout. A real assertion failure from <code>make check</code> exits with <code>2</code>, and with the block above it still turns the pipeline red. You forgive the infrastructure; you do not forgive the tests. The same shape applies to the other five jobs, and to <code>.mingw</code> at line 127, which is the template behind both Windows legs.</p>
+
+<p>If the project would rather not touch the YAML at all, one comment line per job saying <em>why</em> already turns a silent concession into an auditable one: the next reader can then decide whether the reason still holds.</p>
+
+<h3>What this audit does not measure</h3>
+
+<p>An audit that does not declare its own limits is not a measurement, it is an opinion with numbers.</p>
+
+<ul>
+<li><strong>The test suite was never executed.</strong> Nothing here says whether those six jobs pass, fail or are flaky today. What is measured is a gate that <em>cannot close</em>, not an observed failure.</li>
+<li><strong><code>fedora-interop/test</code></strong> (<code>.gitlab-ci.yml:357</code>, the verb at <code>.gitlab-ci.yml:380</code>) runs interop against OpenSSL and NSS through <code>tmt</code>. <code>tmt</code> is not in the instrument's vocabulary of runners, so that job is <strong>not measured</strong>: it is neither counted as a gate nor reported as clean.</li>
+<li><strong><code>meson test</code>, <code>ninja test</code> and <code>ctest</code></strong> are outside the vocabulary too. None of them appears in this file, and it is said here so that <code>6 of 15</code> is not read as a universal denominator.</li>
+<li><strong>The age of those six lines is unknown.</strong> The clone is <code>--depth 1</code> and the GitLab v4 API does not expose <code>blame</code>.</li>
+</ul>
+
+<h3>The part that matters more: my tool said zero first</h3>
+
+<p>The first run of the auditor over GnuTLS returned <strong>0 gates</strong>.</p>
+
+<p>Zero is the answer you want, and that is exactly why it is the most dangerous number an instrument can give you. It was not cleanliness, it was blindness. Three defects in my own tool, all found in that same run:</p>
+
+<ol>
+<li><strong>The autotools runner was invisible.</strong> The regex demanded the substring "test", so <code>make check</code> — the canonical test runner of any C project — did not count as running tests.</li>
+<li><strong><code>extends:</code> was not resolved.</strong> Jobs that only declare <code>allow_failure</code> and inherit <code>script</code> from a template never became units: for the engine, two Windows jobs did not exist.</li>
+<li><strong>The locus of an inherited verb came out <code>None</code>.</strong> Publishing <code>.gitlab-ci.yml:None</code> is publishing a row with no place. It was fixed so that the locus is the template that declares the verb (line 127), and scoped to the job block so that a verb belonging to the <em>next</em> job is not published as its own.</li>
+</ol>
+
+<p>After the fix, <code>--self-test</code> went from 23 to 27 cases and the suite from 32 to 34 tests. <strong>The 6 in this article is the first number my instrument was able to see. The 0 before it was not a result.</strong></p>
+
+<h3>Reproduce it</h3>
+
+<pre><code class="language-bash">git init -q /tmp/audit-gnutls &amp;&amp; cd /tmp/audit-gnutls \
+  &amp;&amp; git remote add origin https://gitlab.com/gnutls/gnutls.git \
+  &amp;&amp; git fetch -q --depth 1 origin 3e3724cdb1ae4b954dfb29b689b990e23fe7bdd9 \
+  &amp;&amp; git checkout -q FETCH_HEAD</code></pre>
+
+<p>No tool is needed to see the finding:</p>
+
+<pre><code class="language-bash">grep -n 'allow_failure' .gitlab-ci.yml</code></pre>
+
+<p>Seven lines come back. The seventh (<code>.gitlab-ci.yml:467</code>, <code>fedora-threadsan/build</code>) is <strong>not</strong> a gate: its only <code>check</code> is <code>TESTS=""</code> (line 465), which walks the test tree without executing anything. Six of the fifteen jobs that invoke a test runner cannot turn the pipeline red.</p>
 
     <section class="cta">
       <p><strong>Everything on this page can be measured again.</strong></p>

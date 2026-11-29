@@ -16,6 +16,7 @@ Uso:
     python3 tools/publicar_devto.py --raiz .                      # seco, todo
     python3 tools/publicar_devto.py --raiz . --slug <slug> --enviar
     python3 tools/publicar_devto.py --reparar <slug> --enviar     # PUT idempotente
+    python3 tools/publicar_devto.py --archivo x.md --borrador --enviar
     python3 tools/publicar_devto.py --listar                      # id | titulo
     python3 tools/publicar_devto.py --pre-vuelo                   # esta maquina, ?puede publicar?
     python3 tools/publicar_devto.py --canonicos --raiz .          # ?a donde apunta cada post?
@@ -24,7 +25,9 @@ RC: 0 sin cambio o publicado · 1 desfase en --check · 2 configuracion
 (clave ausente, proyeccion ilegible) · 3 error de la API · 4 limite de la API
 (429) · 5 cifras que cambian en una sustitucion · 6 canonica invalida ·
 7 el cuerpo no esta en ingles · 8 la red no alcanza dev.to · 9 falta una
-proyeccion · 10 al menos una canonica incoherente · 20 argumentos.
+proyeccion · 10 al menos una canonica incoherente · 11 el PUT borraria un pie
+que la fuente no tiene (medido: 6 de 42 articulos vivos), o el articulo que
+`--archivo` iba a crear ya vive en la cuenta · 20 argumentos.
 """
 
 from __future__ import annotations
@@ -149,7 +152,7 @@ def payload(encabezado: dict, cuerpo: str, publicado: bool) -> dict:
             "  corre tools/devto.py --raiz . --aplicar para regenerar la proyeccion"
             % ", ".join(ilegales)
         )
-    return {
+    datos = {
         "article": {
             "title": encabezado["title"],
             "published": publicado,
@@ -159,6 +162,11 @@ def payload(encabezado: dict, cuerpo: str, publicado: bool) -> dict:
             "tags": tags[:MAX_TAGS],
         }
     }
+    # `series` solo viaja si el encabezado la declara: un campo vacio no es lo
+    # mismo que un articulo sin serie, y dev.to lo guarda como serie "".
+    if encabezado.get("series"):
+        datos["article"]["series"] = encabezado["series"]
+    return datos
 
 
 def huella(cuerpo: str) -> str:
@@ -207,14 +215,27 @@ def transporte_urllib(metodo: str, url: str, clave_api: str, datos: dict | None)
             return error.code, {"error": crudo[:400]}
 
 
+def _exigir_encabezado(encabezado: dict, ruta: Path) -> None:
+    for obligatoria in ("title", "canonical_url"):
+        if not encabezado.get(obligatoria):
+            raise Config("%s: falta %s en el encabezado" % (ruta, obligatoria))
+
+
 def leer(raiz: Path, slug: str) -> tuple[dict, str, Path]:
     ruta = raiz / "portafolio" / "articulos" / slug / NOMBRE
     if not ruta.exists():
         raise Config("no existe la proyeccion: %s (corre tools/devto.py --raiz .)" % ruta)
     encabezado, cuerpo = separar(ruta.read_text(encoding="utf-8"))
-    for obligatoria in ("title", "canonical_url"):
-        if not encabezado.get(obligatoria):
-            raise Config("%s: falta %s en el encabezado" % (ruta, obligatoria))
+    _exigir_encabezado(encabezado, ruta)
+    return encabezado, cuerpo, ruta
+
+
+def leer_ruta(ruta: Path) -> tuple[dict, str, Path]:
+    """Un .md ya escrito en el dialecto de dev.to, fuera del portafolio."""
+    if not ruta.exists():
+        raise Config("no existe el archivo: %s" % ruta)
+    encabezado, cuerpo = separar(ruta.read_text(encoding="utf-8"))
+    _exigir_encabezado(encabezado, ruta)
     return encabezado, cuerpo, ruta
 
 
@@ -274,6 +295,88 @@ def publicar(
     return 0
 
 
+def publicar_archivo(
+    ruta: Path,
+    clave_api: str,
+    transporte,
+    publicado: bool,
+    enviar: bool,
+    permitir_es: bool = False,
+) -> int:
+    """Crea un articulo desde un .md que ya habla el dialecto de dev.to.
+
+    No hay `devto.md` que proyectar ni slug del portafolio: el archivo vive en
+    otro repositorio y su unica forma de viajar es tal cual. Por eso la
+    visibilidad se declara en la linea de ordenes y **no** se lee del
+    encabezado: `published: false` escrito en el archivo es la intencion de
+    quien lo redacto, no el estado del articulo, y derivar la visibilidad del
+    papel es el defecto que publico un borrador sin que nadie lo pidiera
+    (medido el 12-Nov-2026).
+
+    Antes de crear se lista la cuenta y se busca el mismo articulo: un POST a
+    ciegas sobre uno que ya existe publica dos veces, y dev.to no tiene DELETE
+    (medido: 404 en la API v1), asi que el duplicado no se deshace.
+    """
+    encabezado, cuerpo, ruta = leer_ruta(ruta)
+    datos = payload(encabezado, cuerpo, publicado)
+    print("%s" % ruta)
+    print(
+        "  titulo=%r\n  cuerpo=%d lineas %d B sha256:%s\n  canonical=%s\n  tags=%s\n  published=%s"
+        % (
+            encabezado["title"],
+            cuerpo.count("\n") + 1,
+            len(cuerpo.encode("utf-8")),
+            huella(cuerpo),
+            encabezado["canonical_url"],
+            ", ".join(datos["article"]["tags"]),
+            publicado,
+        )
+    )
+    declarado = encabezado.get("published")
+    if declarado is not None:
+        print("  el archivo declara published: %s; la visibilidad la decide la bandera" % declarado)
+    if datos["article"].get("series"):
+        print("  series=%r" % datos["article"]["series"])
+    densidad = densidad_es(cuerpo)
+    if densidad > UMBRAL_ES_ABSOLUTO:
+        print(
+            "  IDIOMA: %.1f marcas espanolas por 1000 caracteres (umbral %.1f): este cuerpo no esta en ingles"
+            % (densidad, UMBRAL_ES_ABSOLUTO)
+        )
+        if enviar and not permitir_es:
+            print(
+                "  RECHAZADO: lo que se publica viaja en ingles. Traduce el cuerpo en su propio articulo;"
+                " --permitir-es solo si de verdad quieres publicar en espanol.",
+                file=sys.stderr,
+            )
+            return 7
+    if not enviar:
+        print("  SECO: no se envio nada. --enviar para publicar.")
+        return 0
+    estado, listado = transporte("GET", API + "/articles/me/all?per_page=1000", clave_api, None)
+    if estado != 200:
+        print("API %d al listar: %s" % (estado, json.dumps(listado)[:400]), file=sys.stderr)
+        return 3
+    remoto, por = localizar(listado, encabezado, "")
+    if remoto is not None:
+        sys.stdout.flush()
+        print(
+            "  FRENO: ya vive un articulo reconocido por %s (id=%s published=%s): %s"
+            % (por, remoto.get("id"), bool(remoto.get("published")), remoto.get("url")),
+            file=sys.stderr,
+        )
+        print(
+            "  Un POST lo duplicaria y dev.to no tiene DELETE. Para cambiar el que ya vive alla: --reparar <slug>.",
+            file=sys.stderr,
+        )
+        return 11
+    estado, respuesta = transporte("POST", API + "/articles", clave_api, datos)
+    if estado not in (200, 201):
+        return fallo_de_api(estado, respuesta)
+    print("  PUBLICADO id=%s url=%s" % (respuesta.get("id"), respuesta.get("url")))
+    return 0
+
+
 def localizar(listado, encabezado: dict, slug: str):
     """El articulo remoto y la clave por la que se reconocio.
 
@@ -324,8 +427,28 @@ def fallo_de_api(estado: int, respuesta) -> int:
     return 3
 
 
-def reparar(raiz: Path, slug: str, clave_api: str, transporte, publicado: bool, enviar: bool) -> int:
-    """PUT idempotente: si el cuerpo remoto ya es el local, no se envia nada."""
+PIE = re.compile(r"<!--\s*HUELLA-PIE-[A-Za-z0-9-]+")
+
+
+def pies_huerfanos(remoto: str, local: str) -> list[str]:
+    """Los pies que el articulo vivo lleva y la fuente no.
+
+    Se editaron en el editor de dev.to y nunca volvieron al arbol. Un PUT
+    manda el cuerpo local entero, asi que los borra en silencio: el articulo
+    pierde el enlace saliente a la canonica. Medido el 12-Nov-2026: 6 de los
+    42 articulos vivos llevan un pie que no existe en ningun repo.
+    """
+    return sorted({m.group(0) for m in PIE.finditer(remoto) if m.group(0) not in local})
+
+
+def reparar(raiz: Path, slug: str, clave_api: str, transporte, publicado, enviar: bool, forzar: bool = False) -> int:
+    """PUT idempotente: si el cuerpo remoto ya es el local, no se envia nada.
+
+    `publicado=None` significa "no tocar la visibilidad". Antes, el valor salia
+    siempre de la linea de ordenes y nunca del articulo que ya vivia alla: un
+    `--reparar` sobre un borrador mandaba `published: True` y lo publicaba. Un
+    borrador salio a la luz sin que nadie lo pidiera.
+    """
     encabezado, cuerpo, _ = leer(raiz, slug)
     estado, listado = transporte("GET", API + "/articles/me/all?per_page=1000", clave_api, None)
     if estado != 200:
@@ -339,17 +462,43 @@ def reparar(raiz: Path, slug: str, clave_api: str, transporte, publicado: bool, 
     print("%s: reconocido por %s (id=%s)" % (slug, por, remoto.get("id")))
     if not remoto.get("canonical_url"):
         print("  WARN: el articulo remoto no declara canonica; el PUT la añade (%s)" % canonica)
-    if normalizar(remoto.get("body_markdown") or "") == normalizar(cuerpo):
+    remoto_publicado = bool(remoto.get("published"))
+    visibilidad = remoto_publicado if publicado is None else bool(publicado)
+    mismo_cuerpo = normalizar(remoto.get("body_markdown") or "") == normalizar(cuerpo)
+    if mismo_cuerpo and visibilidad == remoto_publicado:
         print("%s: sin cambio (id=%s, sha256:%s)" % (slug, remoto["id"], huella(cuerpo)))
         return 0
-    print(
-        "%s: DESFASE id=%s remoto=%d B local=%d B sha256:%s"
-        % (slug, remoto["id"], len(remoto.get("body_markdown") or ""), len(cuerpo.encode("utf-8")), huella(cuerpo))
-    )
+    if mismo_cuerpo:
+        print("%s: cuerpo identico (id=%s, sha256:%s)" % (slug, remoto["id"], huella(cuerpo)))
+    else:
+        huerfanos = pies_huerfanos(remoto.get("body_markdown") or "", cuerpo)
+        if huerfanos:
+            sys.stdout.flush()
+            print(
+                "  FRENO: el remoto lleva %d pie(s) que la fuente no tiene: %s" % (len(huerfanos), ", ".join(huerfanos)),
+                file=sys.stderr,
+            )
+            print(
+                "  El PUT los borraria del articulo vivo: lleva el pie a la fuente, o declara --forzar para descartarlo.",
+                file=sys.stderr,
+            )
+            if enviar and not forzar:
+                return 11
+        print(
+            "%s: DESFASE id=%s remoto=%d B local=%d B sha256:%s"
+            % (slug, remoto["id"], len(remoto.get("body_markdown") or ""), len(cuerpo.encode("utf-8")), huella(cuerpo))
+        )
+    if visibilidad == remoto_publicado:
+        print("  visibilidad: %s, no se toca" % ("publicado" if remoto_publicado else "borrador"))
+    else:
+        print(
+            "  visibilidad: %s -> %s (declarada en la linea de ordenes)"
+            % ("publicado" if remoto_publicado else "borrador", "publicado" if visibilidad else "borrador")
+        )
     if not enviar:
         print("  SECO: no se envio nada. --enviar para reparar.")
         return 0
-    datos = payload(encabezado, cuerpo, publicado)
+    datos = payload(encabezado, cuerpo, visibilidad)
     estado, respuesta = transporte("PUT", "%s/articles/%s" % (API, remoto["id"]), clave_api, datos)
     if estado not in (200, 201):
         return fallo_de_api(estado, respuesta)
@@ -645,6 +794,10 @@ def main(argv=None, transporte=transporte_urllib) -> int:
     p.add_argument("--raiz", default=".", help="raiz del repositorio")
     p.add_argument("--slug", action="append", default=[], help="slug a publicar (repetible)")
     p.add_argument("--enviar", action="store_true", help="sin esta bandera no se hace ninguna peticion")
+    p.add_argument(
+        "--archivo",
+        help="crea un articulo desde un .md ya en dialecto dev.to (front matter title/canonical_url); exige --publicar o --borrador",
+    )
     p.add_argument("--listar", action="store_true", help="lista lo que ya vive en dev.to")
     p.add_argument("--reparar", metavar="SLUG", help="PUT idempotente sobre el articulo ya publicado")
     p.add_argument("--sustituir", metavar="ID", help="reemplaza el cuerpo de un articulo vivo por --cuerpo")
@@ -653,6 +806,16 @@ def main(argv=None, transporte=transporte_urllib) -> int:
     p.add_argument("--excusa", help="razon por la que las cifras cambian; sin ella, se rechaza")
     p.add_argument("--canonica", help="URL https a la que el articulo debe declarar como canonica")
     p.add_argument("--borrador", action="store_true", help="publicar como borrador en vez de publico")
+    p.add_argument(
+        "--publicar",
+        action="store_true",
+        help="con --reparar: deja el articulo publicado (por defecto la visibilidad no se toca)",
+    )
+    p.add_argument(
+        "--forzar",
+        action="store_true",
+        help="con --reparar: descarta a proposito los pies que solo viven en dev.to (RC 11 sin esta bandera)",
+    )
     p.add_argument("--clave-archivo", help="archivo con la clave (por defecto, la variable de entorno)")
     p.add_argument(
         "--pre-vuelo",
@@ -688,6 +851,17 @@ def main(argv=None, transporte=transporte_urllib) -> int:
     try:
         if args.sustituir and not args.cuerpo and not args.canonica:
             raise Config("--sustituir exige --cuerpo <archivo> o --canonica <url>")
+        if args.archivo:
+            otros = args.slug or args.reparar or args.sustituir or args.listar or args.canonicos or args.pre_vuelo
+            if otros:
+                raise Config(
+                    "--archivo crea un articulo y se basta: no se combina con"
+                    " --slug/--reparar/--sustituir/--listar/--canonicos/--pre-vuelo"
+                )
+            if not (args.publicar or args.borrador):
+                raise Config(
+                    "--archivo exige declarar la visibilidad: --borrador (no sale a la luz) o --publicar"
+                )
         if necesita_clave:
             valor, origen = clave(args.clave_archivo)
             print("clave %s %s" % (origen, describir_clave(valor)))
@@ -716,8 +890,21 @@ def main(argv=None, transporte=transporte_urllib) -> int:
                 args.canonica,
             )
         raiz = Path(args.raiz).resolve()
+        if args.archivo:
+            return publicar_archivo(
+                Path(args.archivo).expanduser(),
+                valor,
+                transporte,
+                bool(args.publicar),
+                args.enviar,
+                args.permitir_es,
+            )
         if args.reparar:
-            return reparar(raiz, args.reparar, valor, transporte, publicado, args.enviar)
+            if args.publicar and args.borrador:
+                raise Config("--publicar y --borrador se contradicen: elige uno")
+            # Ninguno de los dos: la visibilidad del articulo vivo no se toca.
+            declarada = True if args.publicar else (False if args.borrador else None)
+            return reparar(raiz, args.reparar, valor, transporte, declarada, args.enviar, args.forzar)
         slugs = args.slug or slugs_en(raiz)
         if not slugs:
             raise Config("no hay articulos en ingles que publicar")

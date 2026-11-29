@@ -57,7 +57,7 @@
     <link rel="alternate" type="text/html" href="https://alexisromtz-lab.github.io/la-auditora/portafolio/articulos/en/how-i-found-6-silent-security-gates-in-gnutls-and-why-ci-green-isnt-always-what-it-seems-145d/"/>
     <published>2026-11-06T00:00:00Z</published>
     <updated>2026-11-06T00:00:00Z</updated>
-    <summary>There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the...</summary>
+    <summary>There is a dangerous assumption in modern software engineering: &quot;The pipeline is green, therefore the code is safe.&quot; In GnuTLS, six test jobs cannot turn it red.</summary>
     <category term="devops"/>
     <category term="gitlab"/>
     <category term="security"/>
